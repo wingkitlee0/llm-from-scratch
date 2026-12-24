@@ -1,3 +1,4 @@
+import json
 import os
 import shutil
 import tempfile
@@ -6,7 +7,7 @@ import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterator, Optional
+from typing import Any, Iterator, Optional
 
 import lightning as L
 import ray
@@ -70,13 +71,16 @@ class CustomRayTrainReportCallback(L.Callback, PrintMixin):
     """
 
     CHECKPOINT_NAME = "checkpoint.ckpt"
+    DATA_STATE_NAME = "data_state.json"
 
     def __init__(
         self,
         interval: IntervalConfig,
+        train_data_iterator: Any | None = None,
     ) -> None:
         super().__init__()
         self.interval = interval
+        self.train_data_iterator = train_data_iterator
         # Track last checkpoint to avoid duplicates
         self._last_checkpointed_global_step = -1
         self._checkpoint_id = 0
@@ -120,6 +124,12 @@ class CustomRayTrainReportCallback(L.Callback, PrintMixin):
         os.makedirs(tmpdir, exist_ok=True)
         ckpt_path = Path(tmpdir, self.CHECKPOINT_NAME).as_posix()
         trainer.save_checkpoint(ckpt_path, weights_only=False)
+
+        if self.train_data_iterator is not None:
+            data_state = self.train_data_iterator.state_dict()
+            data_state_path = Path(tmpdir, self.DATA_STATE_NAME)
+            with open(data_state_path, "w") as f:
+                json.dump(data_state, f)
 
         # Report to train session
         checkpoint = Checkpoint.from_directory(tmpdir)

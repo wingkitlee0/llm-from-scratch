@@ -70,3 +70,67 @@ def tokenize_batch(batch: Dict[str, np.ndarray]) -> Dict[str, np.ndarray]:
         "input_ids": np.array(all_input_ids, dtype=np.int64),
         "labels": np.array(all_labels, dtype=np.int64),
     }
+
+
+def pack_tokenize_batch(
+    batch: Dict[str, np.ndarray],
+    context_length: int = DEFAULT_GPT_CONFIG["context_length"],
+    pack_documents: bool = True,
+) -> Dict[str, np.ndarray]:
+    """Tokenize text rows into fixed-length (input_ids, labels) sequences for Parquet output.
+
+    When pack_documents=True, documents in the batch are concatenated with <|endoftext|>
+    boundaries before slicing into non-overlapping context_length windows. Each output row
+    is a single fixed-length training example so downstream training is strictly 1-to-1
+    (required by Ray 2.61 DatasetCheckpointConfig).
+    """
+    tokenizer = tiktoken.get_encoding("gpt2")
+    texts = batch["text"]
+
+    all_input_ids: list[list[int]] = []
+    all_labels: list[list[int]] = []
+
+    if pack_documents:
+        token_stream: list[int] = []
+        for text in texts:
+            if not isinstance(text, str):
+                continue
+            try:
+                tokens = tokenizer.encode(text, allowed_special={"<|endoftext|>"})
+            except Exception:
+                continue
+            token_stream.extend(tokens)
+            token_stream.append(tokenizer.eot_token)
+
+        for i in range(0, len(token_stream) - context_length, context_length):
+            input_chunk = token_stream[i : i + context_length]
+            target_chunk = token_stream[i + 1 : i + context_length + 1]
+            if len(input_chunk) == context_length and len(target_chunk) == context_length:
+                all_input_ids.append(input_chunk)
+                all_labels.append(target_chunk)
+    else:
+        for text in texts:
+            if not isinstance(text, str):
+                continue
+            try:
+                tokens = tokenizer.encode(text, allowed_special={"<|endoftext|>"})
+            except Exception:
+                continue
+            tokens.append(tokenizer.eot_token)
+            for i in range(0, len(tokens) - context_length, context_length):
+                input_chunk = tokens[i : i + context_length]
+                target_chunk = tokens[i + 1 : i + context_length + 1]
+                if len(input_chunk) == context_length and len(target_chunk) == context_length:
+                    all_input_ids.append(input_chunk)
+                    all_labels.append(target_chunk)
+
+    if not all_input_ids:
+        return {
+            "input_ids": np.empty((0, context_length), dtype=np.int64),
+            "labels": np.empty((0, context_length), dtype=np.int64),
+        }
+
+    return {
+        "input_ids": np.array(all_input_ids, dtype=np.int64),
+        "labels": np.array(all_labels, dtype=np.int64),
+    }
