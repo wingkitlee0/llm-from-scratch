@@ -1,6 +1,8 @@
 import argparse
+import json
 import logging
 import os
+from contextlib import nullcontext
 from typing import Any
 
 import lightning as L
@@ -13,6 +15,8 @@ from lightning.pytorch.loggers import CSVLogger, MLFlowLogger
 from ray.train import (
     Checkpoint,
     CheckpointConfig,
+    DataConfig,
+    DatasetCheckpointConfig,
     FailureConfig,
     RunConfig,
     ScalingConfig,
@@ -64,76 +68,8 @@ def train_func(config: dict[str, Any]):
         logging.ERROR
     )
 
-    train_data = ray.train.get_dataset_shard("train")
-    val_data = ray.train.get_dataset_shard("val")
-
-    assert train_data is not None
-    assert val_data is not None
-
-    train_loader = train_data.iter_torch_batches(
-        batch_size=train_config.train_batch_size,
-        dtypes={"input_ids": torch.long, "labels": torch.long},
-        drop_last=True,
-        prefetch_batches=1,
-        local_shuffle_buffer_size=20000,
-    )
-    val_loader = val_data.iter_torch_batches(
-        batch_size=train_config.val_batch_size,
-        dtypes={"input_ids": torch.long, "labels": torch.long},
-        drop_last=True,
-        prefetch_batches=1,
-    )
-
-    # 5. Model & Trainer
-    model = GPTLightningModule.create(train_config.gpt2_config)
-
-    # 576 batches per step
-    # this is the number of batch_steps per optimizer step
-    num_batches_per_step = 576 // train_config.train_batch_size
-    print(f"num_batches_per_step: {num_batches_per_step}")
-
-    trainer = L.Trainer(
-        strategy=RayDDPStrategy(),
-        max_epochs=train_config.max_epochs,
-        accelerator="auto",
-        devices=1,
-        log_every_n_steps=1,
-        plugins=RayLightningEnvironment(),
-        precision=train_config.precision,  # type: ignore
-        logger=[
-            MLFlowLogger(
-                experiment_name="pretrain",
-                run_id=train_config.mlflow_run_id,
-            ),
-            CSVLogger(
-                save_dir="logs/csv",
-                flush_logs_every_n_steps=1,
-            ),
-        ],
-        callbacks=[
-            TimingDebugCallback(),
-            CustomRayTrainReportCallback(
-                interval=IntervalConfig(
-                    every_n_batches=num_batches_per_step * 8
-                )  # checkpoint every 8 steps
-            ),
-            # TrainLossLoggingCallback(
-            #     interval=IntervalConfig(every_n_batches=config["train_batch_size"]),
-            #     verbose=True,
-            # ),
-        ],
-        accumulate_grad_batches=num_batches_per_step,
-        limit_val_batches=10,
-        val_check_interval=num_batches_per_step * 8,  # unit of batches
-        enable_progress_bar=True,
-        enable_checkpointing=False,
-    )
-
-    trainer = prepare_trainer(trainer)
-
-    print("Starting training...")
-
-    # Check for checkpoint from either:
+    # Check for checkpoint before creating dataset shards so Ray 2.61 mid-epoch
+    # dataset state can be restored alongside the Lightning checkpoint:
     # 1. Manual restore via train_loop_config["restore_checkpoint_path"] (when --new-run is used)
     # 2. Automatic Ray Train checkpoint from ray.train.get_checkpoint() (when resuming same experiment)
     checkpoint = None
@@ -142,11 +78,99 @@ def train_func(config: dict[str, Any]):
     else:
         checkpoint = ray.train.get_checkpoint()
 
-    if checkpoint:
-        print("Loading checkpoint from Ray Train...")
-        with checkpoint.as_directory() as checkpoint_dir:
-            ckpt_path = os.path.join(checkpoint_dir, "checkpoint.ckpt")
-            print(f"Checkpoint path: {ckpt_path}")
+    ckpt_ctx = checkpoint.as_directory() if checkpoint is not None else nullcontext(None)
+    with ckpt_ctx as checkpoint_dir:
+        data_state = None
+        ckpt_path = None
+        if checkpoint_dir is not None:
+            ckpt_path = os.path.join(checkpoint_dir, CustomRayTrainReportCallback.CHECKPOINT_NAME)
+            data_state_path = os.path.join(
+                checkpoint_dir, CustomRayTrainReportCallback.DATA_STATE_NAME
+            )
+            if train_config.enable_data_checkpointing and os.path.exists(data_state_path):
+                with open(data_state_path) as f:
+                    data_state = json.load(f)
+                print(f"Restoring Ray Data iterator state from: {data_state_path}")
+
+        if train_config.enable_data_checkpointing:
+            train_data = ray.train.get_dataset_shard("train", state_dict=data_state)
+        else:
+            train_data = ray.train.get_dataset_shard("train")
+        val_data = ray.train.get_dataset_shard("val")
+
+        assert train_data is not None
+        assert val_data is not None
+
+        # Disable Ray Data prefetching when mid-epoch checkpointing is enabled so
+        # extra uncommitted batches are not pulled ahead before on_train_batch_end.
+        # (PyTorch Lightning's internal _DataFetcher still peeks 1 batch ahead.)
+        train_loader = train_data.iter_torch_batches(
+            batch_size=train_config.train_batch_size,
+            dtypes={"input_ids": torch.long, "labels": torch.long},
+            drop_last=True,
+            prefetch_batches=0 if train_config.enable_data_checkpointing else 1,
+            local_shuffle_buffer_size=20000,
+        )
+        val_loader = val_data.iter_torch_batches(
+            batch_size=train_config.val_batch_size,
+            dtypes={"input_ids": torch.long, "labels": torch.long},
+            drop_last=True,
+            prefetch_batches=1,
+        )
+
+        # 5. Model & Trainer
+        model = GPTLightningModule.create(train_config.gpt2_config)
+
+        # 576 batches per step
+        # this is the number of batch_steps per optimizer step
+        num_batches_per_step = 576 // train_config.train_batch_size
+        print(f"num_batches_per_step: {num_batches_per_step}")
+
+        trainer = L.Trainer(
+            strategy=RayDDPStrategy(),
+            max_epochs=train_config.max_epochs,
+            accelerator="auto",
+            devices=1,
+            log_every_n_steps=1,
+            plugins=RayLightningEnvironment(),
+            precision=train_config.precision,  # type: ignore
+            logger=[
+                MLFlowLogger(
+                    experiment_name="pretrain",
+                    run_id=train_config.mlflow_run_id,
+                ),
+                CSVLogger(
+                    save_dir="logs/csv",
+                    flush_logs_every_n_steps=1,
+                ),
+            ],
+            callbacks=[
+                TimingDebugCallback(),
+                CustomRayTrainReportCallback(
+                    interval=IntervalConfig(
+                        every_n_batches=num_batches_per_step * 8
+                    ),  # checkpoint every 8 steps
+                    train_data_iterator=(
+                        train_data if train_config.enable_data_checkpointing else None
+                    ),
+                ),
+                # TrainLossLoggingCallback(
+                #     interval=IntervalConfig(every_n_batches=config["train_batch_size"]),
+                #     verbose=True,
+                # ),
+            ],
+            accumulate_grad_batches=num_batches_per_step,
+            limit_val_batches=10,
+            val_check_interval=num_batches_per_step * 8,  # unit of batches
+            enable_progress_bar=True,
+            enable_checkpointing=False,
+        )
+
+        trainer = prepare_trainer(trainer)
+
+        print("Starting training...")
+        if ckpt_path is not None:
+            print(f"Loading checkpoint from Ray Train: {ckpt_path}")
             # Lightning will restore model, optimizer, epoch, and global_step
             trainer.fit(
                 model,
@@ -154,13 +178,13 @@ def train_func(config: dict[str, Any]):
                 val_dataloaders=val_loader,
                 ckpt_path=ckpt_path,
             )
-    else:
-        print("Starting training from scratch...")
-        trainer.fit(
-            model,
-            train_dataloaders=train_loader,
-            val_dataloaders=val_loader,
-        )
+        else:
+            print("Starting training from scratch...")
+            trainer.fit(
+                model,
+                train_dataloaders=train_loader,
+                val_dataloaders=val_loader,
+            )
 
 
 def find_latest_checkpoint_manually(restore_path: str) -> str:
@@ -202,7 +226,18 @@ def main(
     restore_path: str | None = None,
     new_run: bool = False,
     smoke_test: bool = False,
+    pretokenized: bool = False,
+    enable_data_checkpointing: bool | None = None,
 ):
+    if enable_data_checkpointing is None:
+        enable_data_checkpointing = pretokenized
+
+    if enable_data_checkpointing and not pretokenized:
+        raise ValueError(
+            "Ray 2.61 native dataset checkpointing requires 1-to-1 pre-tokenized Parquet "
+            "rows (--pretokenized). Run pretokenize.py first, or pass --no-data-checkpointing."
+        )
+
     torch.set_float32_matmul_precision("high")
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
@@ -238,32 +273,50 @@ def main(
     # ctx.enable_rich_progress_bars = False
     # ctx.enable_operator_progress_bars = False
 
-    train_ds = ray.data.read_parquet(
-        os.path.join(data_path, "is_train=1"),
-        shuffle="files",
-    ).select_columns(["text"]).map_batches(
-        tokenize_batch,  # type: ignore
-        batch_size=8,
-        batch_format="numpy",
-        zero_copy_batch=True,
-        compute=ray.data.TaskPoolStrategy(size=6),  # max 10 tasks
-    )
-
-    val_ds = (
-        ray.data.read_parquet(
-            os.path.join(data_path, "is_train=0"),
+    if pretokenized:
+        train_ds = ray.data.read_parquet(
+            os.path.join(data_path, "is_train=1"),
             shuffle="files",
         )
-        .select_columns(["text"])
-        .map_batches(
-            tokenize_batch,  # type: ignore
-            batch_size=32,
-            batch_format="numpy",
-            zero_copy_batch=True,
+        val_ds = (
+            ray.data.read_parquet(
+                os.path.join(data_path, "is_train=0"),
+                shuffle="files",
+            )
+            .limit(50 * 128)
+            .materialize()
         )
-        .limit(50 * 128)
-        .materialize()
-    )
+    else:
+        train_ds = (
+            ray.data.read_parquet(
+                os.path.join(data_path, "is_train=1"),
+                shuffle="files",
+            )
+            .select_columns(["text"])
+            .map_batches(
+                tokenize_batch,  # type: ignore
+                batch_size=8,
+                batch_format="numpy",
+                zero_copy_batch=True,
+                compute=ray.data.TaskPoolStrategy(size=6),  # max 10 tasks
+            )
+        )
+
+        val_ds = (
+            ray.data.read_parquet(
+                os.path.join(data_path, "is_train=0"),
+                shuffle="files",
+            )
+            .select_columns(["text"])
+            .map_batches(
+                tokenize_batch,  # type: ignore
+                batch_size=32,
+                batch_format="numpy",
+                zero_copy_batch=True,
+            )
+            .limit(50 * 128)
+            .materialize()
+        )
 
     # print(f"{val_ds.count()=}")
 
@@ -326,13 +379,28 @@ def main(
                 model_config,
                 run.info.run_id,
                 restore_checkpoint_path=restore_checkpoint_path,
+                enable_data_checkpointing=enable_data_checkpointing,
             )
         else:
             train_loop_config = TrainLoopConfig.create_for_dgx_spark(
                 model_config,
                 run.info.run_id,
                 restore_checkpoint_path=restore_checkpoint_path,
+                enable_data_checkpointing=enable_data_checkpointing,
             )
+
+        dataset_config = (
+            DataConfig(
+                dataset_checkpoint_configs={
+                    "train": DatasetCheckpointConfig(
+                        id_column="_row_id",
+                        generate_id_column=True,
+                    )
+                }
+            )
+            if enable_data_checkpointing
+            else None
+        )
 
         trainer = TorchTrainer(
             train_func,
@@ -341,6 +409,7 @@ def main(
                 "train": train_ds,
                 "val": val_ds,
             },
+            dataset_config=dataset_config,
             scaling_config=get_scaling_config(smoke_test),
             run_config=run_config,
         )
@@ -382,6 +451,17 @@ if __name__ == "__main__":
         action="store_true",
         help="Run a smoke test",
     )
+    parser.add_argument(
+        "--pretokenized",
+        action="store_true",
+        help="Read pre-tokenized 1-to-1 Parquet splits (generated by pretokenize.py) "
+        "and enable Ray 2.61 native mid-epoch dataset checkpointing by default.",
+    )
+    parser.add_argument(
+        "--no-data-checkpointing",
+        action="store_true",
+        help="Disable Ray 2.61 mid-epoch dataset checkpointing even when --pretokenized is set.",
+    )
     args = parser.parse_args()
 
     main(
@@ -390,4 +470,8 @@ if __name__ == "__main__":
         restore_path=args.restore_path,
         new_run=args.new_run,
         smoke_test=args.smoke_test,
+        pretokenized=args.pretokenized,
+        enable_data_checkpointing=(
+            False if args.no_data_checkpointing else args.pretokenized
+        ),
     )

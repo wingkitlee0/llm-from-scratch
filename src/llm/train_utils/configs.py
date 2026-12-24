@@ -25,6 +25,7 @@ class TrainLoopConfig(BaseModel):
     precision: str
     max_epochs: int
     restore_checkpoint_path: str | None = None
+    enable_data_checkpointing: bool = False
 
     @classmethod
     def create_for_dgx_spark(
