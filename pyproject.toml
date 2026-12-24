@@ -22,6 +22,12 @@ dependencies = [
     "torch>=2.16.0",
 ]
 
+[project.optional-dependencies]
+# Only needed to load the original OpenAI GPT-2 checkpoints
+tensorflow = [
+    "tensorflow>=2.20.0",
+]
+
 [project.scripts]
 llm = "llm:main"
 
