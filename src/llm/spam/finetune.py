@@ -4,7 +4,7 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
-from llm.common import get_tokenizer
+from llm.utils.common import get_tokenizer
 from llm.gpt2.pretrained import (
     DEFAULT_MODEL_NAME,
     MODEL_CONFIG_KEYS,

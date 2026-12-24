@@ -240,9 +240,8 @@ def main(
 
     train_ds = ray.data.read_parquet(
         os.path.join(data_path, "is_train=1"),
-        columns=["text"],
         shuffle="files",
-    ).map_batches(
+    ).select_columns(["text"]).map_batches(
         tokenize_batch,  # type: ignore
         batch_size=8,
         batch_format="numpy",
@@ -253,9 +252,9 @@ def main(
     val_ds = (
         ray.data.read_parquet(
             os.path.join(data_path, "is_train=0"),
-            columns=["text"],
             shuffle="files",
         )
+        .select_columns(["text"])
         .map_batches(
             tokenize_batch,  # type: ignore
             batch_size=32,
